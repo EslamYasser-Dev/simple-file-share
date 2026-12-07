@@ -3,7 +3,7 @@ module github.com/EslamYasser-Dev/simple-file-share
 go 1.25.0
 
 require (
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	golang.org/x/image v0.25.0
 	golang.org/x/net v0.57.0
 	google.golang.org/grpc v1.84.0
