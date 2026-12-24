@@ -17,11 +17,13 @@ import (
 
 // UserFileRepository persists user accounts as a JSON document under the
 // storage root's metadata directory (`.file-share/users.json`), which the
-// search index already skips. Writes are atomic (temp file + rename) and
-// guarded by an in-process mutex.
+// search index already skips. Reads use an in-memory cache; writes are atomic
+// (temp file + rename) and refresh that cache under an in-process mutex.
 type UserFileRepository struct {
-	path string
-	mu   sync.RWMutex
+	path   string
+	mu     sync.RWMutex
+	docs   map[string]userDocument
+	loaded bool
 }
 
 var _ ports.UserRepository = (*UserFileRepository)(nil)
@@ -64,7 +66,7 @@ func (d userDocument) toUser() *models.User {
 		OAuthSubject:  d.OAuthSubject,
 		TOTPEnabled:   d.TOTPEnabled,
 		TOTPSecret:    d.TOTPSecret,
-		BackupCodes:   d.BackupCodes,
+		BackupCodes:   append([]string(nil), d.BackupCodes...),
 	}
 	u.Normalize(nil)
 	return u
@@ -87,7 +89,7 @@ func namedDoc(u *models.User) userDocument {
 		OAuthSubject:  u.OAuthSubject,
 		TOTPEnabled:   u.TOTPEnabled,
 		TOTPSecret:    u.TOTPSecret,
-		BackupCodes:   u.BackupCodes,
+		BackupCodes:   append([]string(nil), u.BackupCodes...),
 	}
 }
 
@@ -112,19 +114,19 @@ func (r *UserFileRepository) CreateUser(user *models.User) error {
 		}
 	}
 
+	docs = cloneUserDocuments(docs)
 	docs[user.Username] = namedDoc(&stored)
-	return r.saveLocked(docs)
+	return r.saveAndCacheLocked(docs)
 }
 
 func (r *UserFileRepository) FindByUsername(username string) (*models.User, error) {
+	if err := r.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	docs, err := r.loadLocked()
-	if err != nil {
-		return nil, err
-	}
-	doc, ok := docs[username]
+	doc, ok := r.docs[username]
 	if !ok {
 		return nil, domainerrors.ErrUserNotFound
 	}
@@ -135,14 +137,13 @@ func (r *UserFileRepository) FindByOAuth(provider, subject string) (*models.User
 	if provider == "" || subject == "" {
 		return nil, domainerrors.ErrUserNotFound
 	}
+	if err := r.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	docs, err := r.loadLocked()
-	if err != nil {
-		return nil, err
-	}
-	for _, doc := range docs {
+	for _, doc := range r.docs {
 		if doc.OAuthProvider == provider && doc.OAuthSubject == subject {
 			return doc.toUser(), nil
 		}
@@ -151,15 +152,14 @@ func (r *UserFileRepository) FindByOAuth(provider, subject string) (*models.User
 }
 
 func (r *UserFileRepository) ListUsers() ([]*models.User, error) {
+	if err := r.ensureLoaded(); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	docs, err := r.loadLocked()
-	if err != nil {
-		return nil, err
-	}
-	users := make([]*models.User, 0, len(docs))
-	for _, doc := range docs {
+	users := make([]*models.User, 0, len(r.docs))
+	for _, doc := range r.docs {
 		users = append(users, doc.toUser())
 	}
 	sort.Slice(users, func(i, j int) bool { return users[i].Username < users[j].Username })
@@ -167,25 +167,22 @@ func (r *UserFileRepository) ListUsers() ([]*models.User, error) {
 }
 
 func (r *UserFileRepository) CountUsers() (int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	docs, err := r.loadLocked()
-	if err != nil {
+	if err := r.ensureLoaded(); err != nil {
 		return 0, err
 	}
-	return len(docs), nil
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.docs), nil
 }
 
 func (r *UserFileRepository) GetQuotaBytes(username string) (int64, error) {
+	if err := r.ensureLoaded(); err != nil {
+		return 0, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	docs, err := r.loadLocked()
-	if err != nil {
-		return 0, err
-	}
-	doc, ok := docs[username]
+	doc, ok := r.docs[username]
 	if !ok {
 		return 0, domainerrors.ErrUserNotFound
 	}
@@ -200,13 +197,14 @@ func (r *UserFileRepository) SetQuotaBytes(username string, quotaBytes int64) er
 	if err != nil {
 		return err
 	}
+	docs = cloneUserDocuments(docs)
 	doc, ok := docs[username]
 	if !ok {
 		return domainerrors.ErrUserNotFound
 	}
 	doc.QuotaBytes = quotaBytes
 	docs[username] = doc
-	return r.saveLocked(docs)
+	return r.saveAndCacheLocked(docs)
 }
 
 func (r *UserFileRepository) UpdateUser(user *models.User, oldUsername string) error {
@@ -230,10 +228,13 @@ func (r *UserFileRepository) UpdateUser(user *models.User, oldUsername string) e
 		if _, exists := docs[user.Username]; exists {
 			return domainerrors.ErrUserAlreadyExists
 		}
+	}
+	docs = cloneUserDocuments(docs)
+	if user.Username != oldUsername {
 		delete(docs, oldUsername)
 	}
 	docs[user.Username] = namedDoc(user)
-	return r.saveLocked(docs)
+	return r.saveAndCacheLocked(docs)
 }
 
 func (r *UserFileRepository) DeleteUser(username string) error {
@@ -247,14 +248,21 @@ func (r *UserFileRepository) DeleteUser(username string) error {
 	if _, ok := docs[username]; !ok {
 		return domainerrors.ErrUserNotFound
 	}
+	docs = cloneUserDocuments(docs)
 	delete(docs, username)
-	return r.saveLocked(docs)
+	return r.saveAndCacheLocked(docs)
 }
 
 func (r *UserFileRepository) loadLocked() (map[string]userDocument, error) {
+	if r.loaded {
+		return r.docs, nil
+	}
+
 	data, err := os.ReadFile(r.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return map[string]userDocument{}, nil
+		r.docs = map[string]userDocument{}
+		r.loaded = true
+		return r.docs, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read users file: %w", err)
@@ -267,7 +275,41 @@ func (r *UserFileRepository) loadLocked() (map[string]userDocument, error) {
 	if docs == nil {
 		docs = map[string]userDocument{}
 	}
-	return docs, nil
+	r.docs = docs
+	r.loaded = true
+	return r.docs, nil
+}
+
+func (r *UserFileRepository) ensureLoaded() error {
+	r.mu.RLock()
+	loaded := r.loaded
+	r.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, err := r.loadLocked()
+	return err
+}
+
+func (r *UserFileRepository) saveAndCacheLocked(docs map[string]userDocument) error {
+	if err := r.saveLocked(docs); err != nil {
+		return err
+	}
+	r.docs = docs
+	r.loaded = true
+	return nil
+}
+
+func cloneUserDocuments(docs map[string]userDocument) map[string]userDocument {
+	cloned := make(map[string]userDocument, len(docs))
+	for username, doc := range docs {
+		doc.BackupCodes = append([]string(nil), doc.BackupCodes...)
+		cloned[username] = doc
+	}
+	return cloned
 }
 
 func (r *UserFileRepository) saveLocked(docs map[string]userDocument) error {

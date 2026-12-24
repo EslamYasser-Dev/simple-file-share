@@ -1,7 +1,11 @@
 package fs
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -109,5 +113,95 @@ func TestUserFileRepositoryQuotaMissingUser(t *testing.T) {
 	}
 	if err := repo.SetQuotaBytes("nobody", 100); !errors.Is(err, domainerrors.ErrUserNotFound) {
 		t.Errorf("SetQuotaBytes err = %v, want ErrUserNotFound", err)
+	}
+}
+
+func TestUserFileRepositoryCachedReadsTrackWrites(t *testing.T) {
+	repo := NewUserFileRepository(t.TempDir())
+
+	if _, err := repo.FindByUsername("nobody"); !errors.Is(err, domainerrors.ErrUserNotFound) {
+		t.Fatalf("FindByUsername before create = %v, want ErrUserNotFound", err)
+	}
+	if err := repo.CreateUser(&models.User{
+		Username:    "alice",
+		Enabled:     true,
+		BackupCodes: []string{"original"},
+		CreatedAt:   time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.FindByUsername("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.BackupCodes[0] = "changed outside repository"
+	again, err := repo.FindByUsername("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.BackupCodes[0] != "original" {
+		t.Fatalf("cached backup code was mutated through returned user: %q", again.BackupCodes[0])
+	}
+
+	again.Enabled = false
+	if err := repo.UpdateUser(again, again.Username); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := repo.FindByUsername("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Enabled {
+		t.Fatal("cached user did not reflect the update")
+	}
+
+	updated.Username = "alice-renamed"
+	if err := repo.UpdateUser(updated, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.FindByUsername("alice"); !errors.Is(err, domainerrors.ErrUserNotFound) {
+		t.Fatalf("FindByUsername after rename = %v, want ErrUserNotFound", err)
+	}
+	if err := repo.SetQuotaBytes("alice-renamed", 123); err != nil {
+		t.Fatal(err)
+	}
+	if quota, err := repo.GetQuotaBytes("alice-renamed"); err != nil || quota != 123 {
+		t.Fatalf("GetQuotaBytes after cached update = %d, %v; want 123, nil", quota, err)
+	}
+
+	if err := repo.DeleteUser("alice-renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.FindByUsername("alice-renamed"); !errors.Is(err, domainerrors.ErrUserNotFound) {
+		t.Fatalf("FindByUsername after delete = %v, want ErrUserNotFound", err)
+	}
+}
+
+func BenchmarkUserFileRepositoryFindByUsername(b *testing.B) {
+	root := b.TempDir()
+	repo := NewUserFileRepository(root)
+	enabled := true
+	docs := make(map[string]userDocument, 1000)
+	for i := 0; i < 1000; i++ {
+		username := fmt.Sprintf("user-%04d", i)
+		docs[username] = userDocument{Username: username, Enabled: &enabled}
+	}
+	if err := os.MkdirAll(filepath.Dir(repo.path), 0o700); err != nil {
+		b.Fatal(err)
+	}
+	data, err := json.Marshal(docs)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(repo.path, data, 0o600); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := repo.FindByUsername("user-0999"); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
