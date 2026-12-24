@@ -13,9 +13,6 @@ import (
 
 	_ "embed"
 
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
-
 	"github.com/EslamYasser-Dev/simple-file-share/api"
 	"github.com/EslamYasser-Dev/simple-file-share/application/services"
 	"github.com/EslamYasser-Dev/simple-file-share/domain/ports"
@@ -221,6 +218,8 @@ func (s *Server) Start() error {
 	// the inner layer: it stamps X-Request-Id and records metrics with the
 	// route pattern the mux resolved in place.
 	base := securityHeaders(observeRequests(s.recorder, mux))
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
 	if s.grpcHandler != nil {
 		grpcHandler := s.grpcHandler
 		grpcAuthLimiter := s.grpcAuthLimiter
@@ -246,12 +245,16 @@ func (s *Server) Start() error {
 			}
 			base.ServeHTTP(w, r)
 		})
-		// h2c lets HTTP/2 cleartext (gRPC) through proxies or local clients
-		// share the listener; TLS mode gets HTTP/2 from Go's ALPN instead.
-		s.httpServer.Handler = h2c.NewHandler(inner, &http2.Server{})
+		s.httpServer.Handler = inner
 	} else {
 		s.httpServer.Handler = base
 	}
+	if s.useTLS {
+		protocols.SetHTTP2(true)
+	} else if s.grpcHandler != nil {
+		protocols.SetUnencryptedHTTP2(true)
+	}
+	s.httpServer.Protocols = protocols
 
 	if s.useTLS {
 		certPEM, keyPEM, err := s.tlsGenerator.GenerateCert()

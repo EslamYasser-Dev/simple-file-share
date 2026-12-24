@@ -371,10 +371,6 @@ func (r *FileRepository) deleteUnder(prefix string) error {
 			return err
 		}
 	}
-	// Remove the directory marker itself when prefix is a dir key without slash.
-	if !strings.HasSuffix(strings.TrimSuffix(prefix, "/"), "/") {
-		// prefix already ends with / after normalize; also try bare key.
-	}
 	bare := strings.TrimSuffix(prefix, "/")
 	if bare != "" {
 		if err := r.client.deleteObject(bare); err != nil && !isNotFound(err) {
@@ -698,7 +694,7 @@ func (r *FileRepository) writeZip(dir string, w io.Writer) error {
 		}
 		hdr.Method = zip.Deflate
 		if !mod.IsZero() {
-			hdr.SetModTime(mod)
+			hdr.Modified = mod
 		}
 		fw, err := zw.CreateHeader(hdr)
 		if err != nil {
