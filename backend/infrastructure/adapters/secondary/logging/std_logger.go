@@ -5,14 +5,12 @@ import (
 	"log"
 	"os"
 	"strings"
-	"sync"
 
 	"github.com/EslamYasser-Dev/simple-file-share/domain/ports"
 )
 
 // StdLogger implements domain.Logger using Go's standard log.
 type StdLogger struct {
-	mu     sync.Mutex // thread-safe
 	colors bool
 }
 
